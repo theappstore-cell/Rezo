@@ -66,8 +66,12 @@ export function MixerWindow() {
   const [error, setError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const held = useRef(new Map<string, { volume?: number; mute?: boolean; at: number }>());
+  const asking = useRef(false);
 
   const refresh = useCallback(async () => {
+    // One question at a time: if Windows audio is slow to answer, the next polls must not queue up behind it.
+    if (asking.current) return;
+    asking.current = true;
     try {
       const s = await api.mixerState();
       const now = Date.now();
@@ -88,6 +92,8 @@ export function MixerWindow() {
     } catch (e) {
       setLoadFailed(true);
       setError(String(e));
+    } finally {
+      asking.current = false;
     }
   }, []);
 

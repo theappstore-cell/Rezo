@@ -397,6 +397,10 @@ impl Engine {
         self.change_notify.notify_one();
     }
 
+    pub fn ui_visible(&self) -> bool {
+        self.ui_visible.load(Ordering::Acquire)
+    }
+
     pub fn set_ui_visible(&self, visible: bool) {
         self.ui_visible.store(visible, Ordering::Release);
         crate::audio::set_timer_resolution(visible);

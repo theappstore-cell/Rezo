@@ -222,8 +222,8 @@ fn on_menu(app: &AppHandle, id: &str) {
         _ => {
             if let Some(cmd) = id.strip_prefix("media:") {
                 let cmd = cmd.to_string();
-                tauri::async_runtime::spawn_blocking(move || {
-                    if let Err(e) = crate::media::command(&cmd, None) {
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = crate::media::command(&cmd, None).await {
                         log::warn!("commande média {cmd} : {e}");
                     }
                 });

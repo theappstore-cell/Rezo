@@ -188,13 +188,17 @@ pub async fn sync_speakers(engine: Eng<'_>) -> Res<SyncReply> {
 }
 
 #[tauri::command]
-pub async fn media_state() -> Res<crate::media::MediaState> {
-    tauri::async_runtime::spawn_blocking(crate::media::state).await.map_err(e2s)?.map_err(e2s)
+pub async fn media_state(window: tauri::WebviewWindow, engine: Eng<'_>) -> Res<crate::media::MediaState> {
+    // The page may keep asking while the main window is hidden: that is no reason to ask Windows.
+    if window.label() == "main" && !engine.ui_visible() {
+        return Ok(crate::media::last_known());
+    }
+    Ok(crate::media::state().await)
 }
 
 #[tauri::command]
 pub async fn media_command(cmd: String, position_ms: Option<u64>) -> Res<()> {
-    tauri::async_runtime::spawn_blocking(move || crate::media::command(&cmd, position_ms)).await.map_err(e2s)?.map_err(e2s)
+    crate::media::command(&cmd, position_ms).await.map_err(e2s)
 }
 
 #[tauri::command]
