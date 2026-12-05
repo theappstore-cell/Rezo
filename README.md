@@ -2,6 +2,8 @@
 
 Rezo sends what your computer is playing to the speakers around your home, all at once: Sonos, UPnP/DLNA renderers, other PCs running a small receiver, and phones or tablets through a web page. Each speaker gets its own channel strip (gain, EQ, effects, pan, delay) so rooms can be balanced and lined up by ear.
 
+> **Using Rezo 0.4.0 or 0.5.0 on Windows? Update to 0.5.1 or later.** Left open for hours, those versions fill `explorer.exe` with threads until the whole PC slows down. Quitting Rezo is enough for the PC to recover; symptoms, cause and fix are in [issue #31](https://github.com/theappstore-cell/Rezo/issues/31).
+
 ![Console view](docs/images/console.jpg)
 
 <p>
