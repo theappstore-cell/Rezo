@@ -1,4 +1,4 @@
-import { AppWindow, ChevronDown, MonitorSpeaker, Pin, Plus, Settings, Minus, SlidersHorizontal, VolumeX } from 'lucide-react';
+import { AppWindow, ChevronDown, MonitorSpeaker, Pin, Plus, Settings, Minus, Phone, SlidersHorizontal, VolumeX } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { dbToPos, fmtDb, posToDb, roundTo } from '../lib/db';
@@ -85,11 +85,15 @@ function MasterBlock({ className = '' }: { className?: string }) {
   const muted = useStore((s) => s.s?.masterMute ?? false);
   const setMaster = useStore((s) => s.setMaster);
   const setMasterMute = useStore((s) => s.setMasterMute);
+  const callApp = useStore((s) => s.s?.callApp ?? null);
+  const duckDb = useStore((s) => s.s?.settings.duckDb ?? 0);
+  const callHint = callApp ? t('Appel en cours ({app}) : musique baissée de {db} dB', { app: callApp, db: duckDb }) : t('Appel en cours : musique baissée de {db} dB', { db: duckDb });
   return (
     <div className={className}>
       <div className="mb-0.5 flex items-center justify-between gap-2">
         <span className="legend">{t('Volume général')}</span>
         <span className="flex items-center gap-1.5">
+          {callApp !== null && <span role="status" className="num flex items-center gap-1 whitespace-nowrap text-[11px]" style={{ color: 'var(--c-warn)' }} title={callHint} aria-label={callHint}><Phone size={11} /> −{duckDb} dB</span>}
           <button type="button" className="key key-icon grid !h-[20px] !w-[22px] place-items-center" style={tint('var(--c-bad)')} data-on={muted} aria-pressed={muted}
             title={muted ? t('Rétablir le son de toutes les enceintes (M)') : t('Couper toutes les enceintes (M)')} aria-label={t('Couper toutes les enceintes')} onClick={() => setMasterMute(!muted)}>
             <VolumeX size={12} />

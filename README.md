@@ -25,6 +25,8 @@ Rezo sends what your computer is playing to the speakers around your home, all a
 - **Rooms and scenes**: group speakers into rooms, save complete mixes and recall them in one click (or with the 1-9 keys).
 - **Views**: Rooms, Map and Console (mixing desk with MIDI Learn), as tabs of one window that adapts to its width, down to 360 px. The Map shows speakers by room, or on a floor plan: import a picture of your home, place the speakers on it and watch a glow follow each one's level.
 - **Media controls** (Windows): play/pause, previous, next and a seek bar you can drag, for whatever the PC is playing (Spotify, a browser, a media player).
+- **Fades**: speakers fade in and out when they are switched on or off, and a scene change glides from one mix to the other. The length is set in Settings (0 to 2 s).
+- **Quieter during calls** (optional, Windows): the speakers go down by 10 to 30 dB while Discord, Teams, Zoom, WhatsApp, a browser or another call app is using a microphone, and come back when the call is over.
 - **Desktop widgets**: small borderless windows to leave on the desktop, Rainmeter style: player, master volume, rooms, scenes and level meter. Each one can stay on top of every window, behave like a normal window, stay below the windows, or sit on the desktop (still visible after Win+D); background opacity, size, position lock and click-through are set in Settings.
 - **Notification-area menu**: play/pause and tracks, rooms on/off, scenes, master volume and mute, and the widgets, without opening the window.
 - **Identify and network health**: a short chime on one speaker to tell it apart, and for each speaker its ping, jitter and lost echoes, with a Reconnect button when a stream has a problem.
@@ -69,7 +71,7 @@ macOS does not let applications record the system output directly, so Rezo recor
 2. In **Audio MIDI Setup**, create a **Multi-Output Device** with your speakers or headphones and BlackHole, and select it as the sound output.
 3. Start Rezo and allow microphone access when asked: Rezo picks BlackHole automatically.
 
-The audio mixer window, single-application capture and Smart Output are Windows-only.
+The audio mixer window, single-application capture, Smart Output and call detection are Windows-only.
 
 ## Requirements
 

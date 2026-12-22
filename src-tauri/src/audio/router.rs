@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -18,6 +18,44 @@ const TARGET_BACKLOG_SAMPLES: usize = BLOCK_SAMPLES * 2;
 const FILTER_TAIL_FRAMES: usize = SAMPLE_RATE as usize / 10;
 const MAX_BURST_BLOCKS: u32 = 8;
 const ZEROS: [f32; BLOCK_SAMPLES] = [0.0; BLOCK_SAMPLES];
+const BLOCKS_PER_SEC: f32 = SAMPLE_RATE as f32 / BLOCK_FRAMES as f32;
+// Mute and solo have to answer at once: their fade is never longer than 250 ms.
+const QUICK_FADE_BLOCKS: u32 = SAMPLE_RATE / BLOCK_FRAMES as u32 / 4;
+// Music goes down quickly when a call starts and comes back gently.
+const DUCK_ATTACK_DB: f32 = 40.0 / BLOCKS_PER_SEC;
+const DUCK_RELEASE_DB: f32 = 12.0 / BLOCKS_PER_SEC;
+
+// Asks the router for silence, then for a fade-in from zero. A new connection can ask and release within one block:
+// the release is kept until the router has seen it, otherwise the sound would start at full level.
+#[derive(Default)]
+pub struct Hold(AtomicU8);
+
+impl Hold {
+    const OPEN: u8 = 0;
+    const HELD: u8 = 1;
+    const RELEASED: u8 = 2;
+
+    pub fn hold(&self) {
+        self.0.store(Self::HELD, Ordering::Release);
+    }
+
+    // Without a hold before it (a player resuming its download), the sound goes on without a fade.
+    pub fn release(&self) {
+        let _ = self.0.compare_exchange(Self::HELD, Self::RELEASED, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    // Router side: true while the channel must be silent, and for one block after the release.
+    fn poll(&self) -> bool {
+        match self.0.load(Ordering::Acquire) {
+            Self::OPEN => false,
+            Self::HELD => true,
+            _ => {
+                let _ = self.0.compare_exchange(Self::RELEASED, Self::OPEN, Ordering::AcqRel, Ordering::Relaxed);
+                true
+            }
+        }
+    }
+}
 
 pub struct ChannelShared {
     pub gain_db: AtomicF32,
@@ -50,6 +88,10 @@ pub struct ChannelShared {
     pub peak_r: AtomicF32,
     // Set by "Identify": the router mixes a short two-note chime into this speaker only.
     pub chime: AtomicBool,
+    // Nobody is listening yet (HTTP stream not started): silent, then fades in once released. Shared with the tap.
+    pub hold: Arc<Hold>,
+    // Being switched off: fades out, the stream stops afterwards.
+    pub leaving: AtomicBool,
 }
 
 impl ChannelShared {
@@ -84,6 +126,8 @@ impl ChannelShared {
             peak_l: AtomicF32::default(),
             peak_r: AtomicF32::default(),
             chime: AtomicBool::new(false),
+            hold: Arc::new(Hold::default()),
+            leaving: AtomicBool::new(false),
         });
         s.load(p);
         s
@@ -140,6 +184,10 @@ pub struct ChannelRuntime {
     dirty: bool,
     // Frame position inside the identification chime while it plays.
     chime_at: Option<u32>,
+    // Fade position, 0 (silent) to 1. The gain is its square: exactly 1 at rest, so an untouched signal stays bit-exact.
+    fade: f32,
+    // Switched on or off (full fade) rather than muted (quick one).
+    slow_fade: bool,
 }
 
 impl ChannelRuntime {
@@ -155,6 +203,8 @@ impl ChannelRuntime {
             quiet_run: 0,
             dirty: false,
             chime_at: None,
+            fade: 0.0,
+            slow_fade: true,
         })
     }
 
@@ -187,7 +237,38 @@ pub struct RouterShared {
     pub max_block_ns: AtomicU64,
     pub quiet_channel_blocks: AtomicU64,
     pub total_channel_blocks: AtomicU64,
+    // Length of the fades in blocks (0: none).
+    pub fade_blocks: AtomicU32,
+    // Bumped by a scene change: volumes then glide to their new value over one fade.
+    pub glide: AtomicU32,
+    // Level under the master while a call is in progress (0: none).
+    pub duck_db: AtomicF32,
     stop: AtomicBool,
+}
+
+impl RouterShared {
+    fn new() -> RouterShared {
+        RouterShared {
+            master_db: AtomicF32::default(),
+            master_mute: AtomicBool::new(false),
+            peak_in_l: AtomicF32::default(),
+            peak_in_r: AtomicF32::default(),
+            dropped_blocks: AtomicU64::new(0),
+            blocks: AtomicU64::new(0),
+            busy_ns: AtomicU64::new(0),
+            max_block_ns: AtomicU64::new(0),
+            quiet_channel_blocks: AtomicU64::new(0),
+            total_channel_blocks: AtomicU64::new(0),
+            fade_blocks: AtomicU32::new(0),
+            glide: AtomicU32::new(0),
+            duck_db: AtomicF32::default(),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_fade_ms(&self, ms: u32) {
+        self.fade_blocks.store((ms as f32 * BLOCKS_PER_SEC / 1000.0).round() as u32, Ordering::Relaxed);
+    }
 }
 
 pub struct Router {
@@ -202,19 +283,7 @@ impl Router {
     pub fn start() -> Router {
         let (tx, rx) = unbounded::<Cmd>();
         let (gtx, grx) = bounded::<Garbage>(64);
-        let shared = Arc::new(RouterShared {
-            master_db: AtomicF32::default(),
-            master_mute: AtomicBool::new(false),
-            peak_in_l: AtomicF32::default(),
-            peak_in_r: AtomicF32::default(),
-            dropped_blocks: AtomicU64::new(0),
-            blocks: AtomicU64::new(0),
-            busy_ns: AtomicU64::new(0),
-            max_block_ns: AtomicU64::new(0),
-            quiet_channel_blocks: AtomicU64::new(0),
-            total_channel_blocks: AtomicU64::new(0),
-            stop: AtomicBool::new(false),
-        });
+        let shared = Arc::new(RouterShared::new());
         let s2 = shared.clone();
         let join = thread::Builder::new()
             .name("rezo-router".into())
@@ -269,10 +338,95 @@ impl Drop for Router {
     }
 }
 
-struct MasterCache {
+fn step_fade(pos: f32, to: f32, blocks: u32) -> f32 {
+    if blocks == 0 {
+        return to;
+    }
+    let step = 1.0 / blocks as f32;
+    // A hair more than one step, so that rounding errors never add a block.
+    if (to - pos).abs() <= step * 1.01 {
+        to
+    } else if to > pos {
+        pos + step
+    } else {
+        pos - step
+    }
+}
+
+// Everything applied to all speakers at once: master volume, master mute and the dip during a call.
+struct MasterStage {
     db: f32,
-    muted: bool,
-    lin: f32,
+    vol: f32,
+    vol_to: f32,
+    fade: f32,
+    duck_db: f32,
+    duck: f32,
+    // Gain reached at the end of the last block that carried sound.
+    cur: f32,
+    was_silent: bool,
+    glide_seq: u32,
+    glide_left: u32,
+}
+
+impl MasterStage {
+    fn new() -> Self {
+        Self { db: f32::NAN, vol: 1.0, vol_to: 1.0, fade: 1.0, duck_db: 0.0, duck: 1.0, cur: 1.0, was_silent: true, glide_seq: 0, glide_left: 0 }
+    }
+
+    // Blocks left in the current volume glide, this one included.
+    fn next_glide(&mut self, sh: &RouterShared, fade_blocks: u32) -> u32 {
+        let seq = sh.glide.load(Ordering::Relaxed);
+        if seq != self.glide_seq {
+            self.glide_seq = seq;
+            self.glide_left = fade_blocks;
+        }
+        let left = self.glide_left;
+        self.glide_left = left.saturating_sub(1);
+        left
+    }
+
+    // Gains at the start and at the end of this block. Next to silence nothing can click: go straight to the target.
+    fn next_gain(&mut self, sh: &RouterShared, silent_in: bool, quick: u32, glide: u32) -> (f32, f32) {
+        let snap = silent_in || self.was_silent;
+        self.was_silent = silent_in;
+        let db = sh.master_db.load();
+        if db != self.db {
+            self.db = db;
+            self.vol_to = db_to_lin(db);
+        }
+        if self.vol != self.vol_to {
+            self.vol = if glide > 1 && !snap { self.vol + (self.vol_to - self.vol) / glide as f32 } else { self.vol_to };
+        }
+        let on = if sh.master_mute.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+        self.fade = if snap { on } else { step_fade(self.fade, on, quick) };
+        let duck_to = sh.duck_db.load();
+        if self.duck_db != duck_to {
+            self.duck_db = if duck_to < self.duck_db { (self.duck_db - DUCK_ATTACK_DB).max(duck_to) } else { (self.duck_db + DUCK_RELEASE_DB).min(duck_to) };
+            self.duck = db_to_lin(self.duck_db);
+        }
+        let to = self.vol * self.fade * self.fade * self.duck;
+        let from = if snap { to } else { self.cur };
+        self.cur = to;
+        (from, to)
+    }
+}
+
+fn apply_gain(block: &mut [f32; BLOCK_SAMPLES], from: f32, to: f32) {
+    if from == to {
+        if to != 1.0 {
+            for s in block.iter_mut() {
+                *s *= to;
+            }
+        }
+        return;
+    }
+    let step = (to - from) / BLOCK_FRAMES as f32;
+    for (i, frame) in block.chunks_exact_mut(CHANNELS).enumerate() {
+        let g = from + step * (i + 1) as f32;
+        for s in frame.iter_mut() {
+            *s *= g;
+        }
+    }
 }
 
 // "Identify": a soft two-note chime (C6 then G5), about -14 dBFS at its peak, one second long.
@@ -312,22 +466,15 @@ fn process_block(
     block: &mut [f32; BLOCK_SAMPLES],
     work: &mut [f32; BLOCK_SAMPLES],
     sh: &RouterShared,
-    master: &mut MasterCache,
+    master: &mut MasterStage,
 ) {
     let silent_in = block.iter().all(|s| *s == 0.0);
+    let fade_blocks = sh.fade_blocks.load(Ordering::Relaxed);
+    let quick = fade_blocks.min(QUICK_FADE_BLOCKS);
+    let glide = master.next_glide(sh, fade_blocks);
+    let (from, to) = master.next_gain(sh, silent_in, quick, glide);
     if !silent_in {
-        let mdb = sh.master_db.load();
-        let muted = sh.master_mute.load(Ordering::Relaxed);
-        if mdb != master.db || muted != master.muted {
-            master.db = mdb;
-            master.muted = muted;
-            master.lin = if muted { 0.0 } else { db_to_lin(mdb) };
-        }
-        if master.lin != 1.0 {
-            for s in block.iter_mut() {
-                *s *= master.lin;
-            }
-        }
+        apply_gain(block, from, to);
         let (il, ir) = block_peaks(block);
         sh.peak_in_l.fetch_max_pos(il);
         sh.peak_in_r.fetch_max_pos(ir);
@@ -347,9 +494,26 @@ fn process_block(
         if s.chime.swap(false, Ordering::Relaxed) {
             ch.chime_at = Some(0);
         }
-        let quiet = silent_in || silenced;
+        let hold = s.hold.poll();
+        let off = hold || s.leaving.load(Ordering::Relaxed);
+        ch.slow_fade |= off;
+        ch.fade = if hold || (silent_in && (off || silenced)) {
+            0.0
+        } else {
+            step_fade(ch.fade, if off || silenced { 0.0 } else { 1.0 }, if ch.slow_fade { fade_blocks } else { quick })
+        };
+        ch.slow_fade &= ch.fade != 1.0;
+        let quiet = silent_in || ch.fade == 0.0;
         ch.quiet_run = if quiet { ch.quiet_run.saturating_add(1) } else { 0 };
         sh.total_channel_blocks.fetch_add(1, Ordering::Relaxed);
+        if hold && ch.quiet_run <= ch.tail_blocks() {
+            // The next listener must not hear the end of what the previous one was playing.
+            ch.quiet_run = ch.tail_blocks() + 1;
+            ch.delay.clear();
+        }
+        if ch.fade == 0.0 && ch.quiet_run > ch.tail_blocks() {
+            ch.dsp.close();
+        }
         if quiet && ch.quiet_run > ch.tail_blocks() && ch.chime_at.is_some() {
             work.copy_from_slice(&ZEROS);
             ch.chime_at = ch.chime_at.and_then(|t| add_chime(work, t));
@@ -387,7 +551,8 @@ fn process_block(
             gate_thresh_db: s.gate_thresh_db.load(),
             mode: s.mode.load(Ordering::Relaxed),
             phase: s.phase.load(Ordering::Relaxed),
-            silenced,
+            fade: ch.fade * ch.fade,
+            glide,
             eq6_on: s.eq6_on.load(Ordering::Relaxed),
             eq6: std::array::from_fn(|i| s.eq6[i].load()),
         };
@@ -438,7 +603,7 @@ fn run(rx: Receiver<Cmd>, garbage: Sender<Garbage>, sh: Arc<RouterShared>) {
     let mut channels: Vec<Box<ChannelRuntime>> = Vec::with_capacity(32);
     let mut block = [0.0f32; BLOCK_SAMPLES];
     let mut work = [0.0f32; BLOCK_SAMPLES];
-    let mut master = MasterCache { db: f32::NAN, muted: false, lin: 1.0 };
+    let mut master = MasterStage::new();
 
     let block_dur = Duration::from_secs_f64(BLOCK_FRAMES as f64 / SAMPLE_RATE as f64);
     let mut next_silence = Instant::now();
@@ -552,8 +717,8 @@ mod tests {
     #[test]
     fn chime_plays_once_on_one_speaker_and_master_mute_silences_the_rest() {
         let (mut chans, mut cons) = make_channels(2, ChannelParams::default());
-        let sh = RouterShared::test_new();
-        let mut master = MasterCache { db: f32::NAN, muted: false, lin: 1.0 };
+        let sh = RouterShared::new();
+        let mut master = MasterStage::new();
         let mut block = [0.0f32; BLOCK_SAMPLES];
         let mut work = [0.0f32; BLOCK_SAMPLES];
         // Long silence first, so both channels are on the zero-output shortcut.
@@ -645,12 +810,12 @@ mod tests {
         p.high_db = -3.0;
         p.delay_ms = 30.0;
         let (mut chans, mut cons) = make_channels(1, p);
-        let sh = RouterShared::test_new();
-        let mut master = MasterCache { db: f32::NAN, muted: false, lin: 1.0 };
+        let sh = RouterShared::new();
+        let mut master = MasterStage::new();
         let (mut block, mut work, mut phase) = ([0.0f32; BLOCK_SAMPLES], [0.0f32; BLOCK_SAMPLES], 0.0f32);
 
         let (mut refs, mut rcons) = make_channels(1, ChannelParams { low_db: 4.0, high_db: -3.0, delay_ms: 30.0, ..Default::default() });
-        let mut master_ref = MasterCache { db: f32::NAN, muted: false, lin: 1.0 };
+        let mut master_ref = MasterStage::new();
         let mut max_diff = 0.0f32;
         let mut saw_quiet = false;
         for i in 0..(400 * 4) {
@@ -683,6 +848,190 @@ mod tests {
         assert!(max_diff < 1e-6, "écart max {max_diff}");
     }
 
+    // Plays a constant level through one speaker and returns what comes out, block after block. A constant makes any
+    // jump of the gain visible as a jump between two samples.
+    struct Rig {
+        chans: Vec<Box<ChannelRuntime>>,
+        cons: Vec<Consumer<f32>>,
+        sh: RouterShared,
+        master: MasterStage,
+        last: f32,
+        max_step: f32,
+    }
+
+    const LEVEL: f32 = 0.25;
+
+    impl Rig {
+        fn new(fade_ms: u32) -> Rig {
+            let (chans, cons) = make_channels(1, ChannelParams::default());
+            let sh = RouterShared::new();
+            sh.set_fade_ms(fade_ms);
+            Rig { chans, cons, sh, master: MasterStage::new(), last: 0.0, max_step: 0.0 }
+        }
+
+        fn block(&mut self, level: f32) -> f32 {
+            let (mut block, mut work) = ([level; BLOCK_SAMPLES], [0.0f32; BLOCK_SAMPLES]);
+            process_block(&mut self.chans, &mut block, &mut work, &self.sh, &mut self.master);
+            let n = self.cons[0].slots();
+            let chunk = self.cons[0].read_chunk(n).unwrap();
+            let (a, b) = chunk.as_slices();
+            for v in a.iter().chain(b).step_by(CHANNELS) {
+                self.max_step = self.max_step.max((v - self.last).abs());
+                self.last = *v;
+            }
+            chunk.commit_all();
+            self.last
+        }
+
+        // Number of blocks until the output settles at `to`: a ramp ends within rounding errors of its target, the
+        // block after it is exact.
+        fn blocks_until(&mut self, to: f32) -> u32 {
+            for n in 1..4000 {
+                if (self.block(LEVEL) - to).abs() < 1e-6 {
+                    assert_eq!(self.block(LEVEL), to);
+                    return n;
+                }
+            }
+            panic!("never reached {to}, stuck at {}", self.last);
+        }
+
+        fn shared(&self) -> &ChannelShared {
+            &self.chans[0].shared
+        }
+    }
+
+    #[test]
+    fn speaker_fades_in_and_out_without_a_jump() {
+        let mut r = Rig::new(1000);
+        assert_eq!(r.blocks_until(LEVEL), 400, "one second to fade in, then the untouched signal");
+        r.shared().leaving.store(true, Ordering::Relaxed);
+        for _ in 0..200 {
+            r.block(LEVEL);
+        }
+        // Switched on again halfway: goes back up from where it was.
+        let half = r.last;
+        assert!(half > 0.2 * LEVEL && half < 0.3 * LEVEL, "{half}");
+        r.shared().leaving.store(false, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(LEVEL), 200);
+        r.shared().leaving.store(true, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(0.0), 400);
+        assert!(r.max_step < LEVEL * 2.5 / (400 * BLOCK_FRAMES) as f32, "step {}", r.max_step);
+    }
+
+    #[test]
+    fn held_speaker_is_silent_and_fades_in_once_released() {
+        let mut r = Rig::new(400);
+        r.shared().hold.hold();
+        for _ in 0..300 {
+            assert_eq!(r.block(LEVEL), 0.0);
+        }
+        r.shared().hold.release();
+        assert_eq!(r.block(LEVEL), 0.0);
+        assert_eq!(r.blocks_until(LEVEL), 160);
+        // A new connection takes over within one block: it hears silence at once, whatever the delay line held.
+        r.shared().delay_ms.store(20.0);
+        for _ in 0..20 {
+            r.block(LEVEL);
+        }
+        r.shared().hold.hold();
+        r.shared().hold.release();
+        (r.last, r.max_step) = (0.0, 0.0);
+        assert_eq!(r.block(LEVEL), 0.0);
+        assert_eq!(r.max_step, 0.0);
+        assert_eq!(r.blocks_until(LEVEL), 160 + 8);
+        r.shared().hold.release();
+        assert_eq!(r.block(LEVEL), LEVEL, "nothing to release");
+        assert!(r.max_step < 1e-4, "step {}", r.max_step);
+    }
+
+    #[test]
+    fn mutes_fade_quickly_and_reverse_cleanly() {
+        let mut r = Rig::new(2000);
+        r.blocks_until(LEVEL);
+        r.shared().mute.store(true, Ordering::Relaxed);
+        for _ in 0..50 {
+            r.block(LEVEL);
+        }
+        r.shared().mute.store(false, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(LEVEL), 50);
+        r.shared().mute.store(true, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(0.0), QUICK_FADE_BLOCKS);
+        r.shared().mute.store(false, Ordering::Relaxed);
+        r.blocks_until(LEVEL);
+        r.sh.master_mute.store(true, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(0.0), QUICK_FADE_BLOCKS);
+        r.sh.master_mute.store(false, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(LEVEL), QUICK_FADE_BLOCKS);
+        assert!(r.max_step < 1e-4, "step {}", r.max_step);
+        // Muted during silence: the first sound after it must not come out.
+        r.block(0.0);
+        r.sh.master_mute.store(true, Ordering::Relaxed);
+        assert_eq!(r.block(LEVEL), 0.0);
+        r.sh.master_mute.store(false, Ordering::Relaxed);
+        r.blocks_until(LEVEL);
+        // Same for one speaker, once its chain has gone to sleep.
+        for _ in 0..200 {
+            r.block(0.0);
+        }
+        r.shared().mute.store(true, Ordering::Relaxed);
+        r.block(0.0);
+        assert_eq!(r.block(LEVEL), 0.0);
+        r.max_step = 0.0;
+        r.shared().mute.store(false, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(LEVEL), QUICK_FADE_BLOCKS);
+        assert!(r.max_step < 1e-4, "step {}", r.max_step);
+    }
+
+    #[test]
+    fn without_fades_everything_takes_one_block() {
+        let mut r = Rig::new(0);
+        assert_eq!(r.blocks_until(LEVEL), 1);
+        r.shared().mute.store(true, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(0.0), 1);
+        r.shared().mute.store(false, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(LEVEL), 1);
+        r.sh.master_mute.store(true, Ordering::Relaxed);
+        assert_eq!(r.blocks_until(0.0), 1);
+        r.sh.master_mute.store(false, Ordering::Relaxed);
+        r.sh.glide.fetch_add(1, Ordering::Relaxed);
+        r.shared().volume_db.store(-20.0);
+        r.blocks_until(LEVEL * db_to_lin(-20.0));
+    }
+
+    #[test]
+    fn scene_change_glides_to_the_new_volumes() {
+        let mut r = Rig::new(400);
+        r.blocks_until(LEVEL);
+        r.sh.glide.fetch_add(1, Ordering::Relaxed);
+        r.shared().volume_db.store(-20.0);
+        r.sh.master_db.store(-6.0);
+        r.max_step = 0.0;
+        for _ in 0..160 {
+            r.block(LEVEL);
+        }
+        let want = LEVEL * db_to_lin(-6.0) * db_to_lin(-20.0);
+        assert!((r.last - want).abs() < 1e-6, "{} instead of {want}", r.last);
+        assert!(r.max_step < 1e-4, "step {}", r.max_step);
+        // A fader moved by hand still answers within one block.
+        r.shared().volume_db.store(0.0);
+        r.block(LEVEL);
+        assert!((r.last - LEVEL * db_to_lin(-6.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_call_lowers_the_music_and_brings_it_back() {
+        let mut r = Rig::new(400);
+        r.blocks_until(LEVEL);
+        r.max_step = 0.0;
+        r.sh.duck_db.store(-20.0);
+        let down = r.blocks_until(LEVEL * db_to_lin(-20.0));
+        assert!((195..=205).contains(&down), "half a second down, got {down} blocks");
+        r.sh.duck_db.store(0.0);
+        let up = r.blocks_until(LEVEL);
+        assert!((660..=675).contains(&up), "under two seconds up, got {up} blocks");
+        assert!(r.max_step < 1e-4, "step {}", r.max_step);
+    }
+
     #[test]
     #[ignore]
     fn bench_process_block() {
@@ -700,8 +1049,8 @@ mod tests {
             }
             p.delay_ms = delay;
             let (mut chans, mut cons) = make_channels(4, p);
-            let sh = RouterShared::test_new();
-            let mut master = MasterCache { db: f32::NAN, muted: false, lin: 1.0 };
+            let sh = RouterShared::new();
+            let mut master = MasterStage::new();
             let (mut block, mut work, mut phase) = ([0.0f32; BLOCK_SAMPLES], [0.0f32; BLOCK_SAMPLES], 0.0f32);
             let n = 100_000u32;
             let mut total = Duration::ZERO;
@@ -725,25 +1074,6 @@ mod tests {
             }
             let per_block_us = total.as_secs_f64() * 1e6 / n as f64;
             println!("{name:<40} {per_block_us:7.2} µs/bloc (4 enceintes)  =>  {:.3} % d'un cœur en temps réel", per_block_us * 400.0 / 1e6 * 100.0);
-        }
-    }
-}
-
-impl RouterShared {
-    #[cfg(test)]
-    pub fn test_new() -> RouterShared {
-        RouterShared {
-            master_db: AtomicF32::default(),
-            master_mute: AtomicBool::new(false),
-            peak_in_l: AtomicF32::default(),
-            peak_in_r: AtomicF32::default(),
-            dropped_blocks: AtomicU64::new(0),
-            blocks: AtomicU64::new(0),
-            busy_ns: AtomicU64::new(0),
-            max_block_ns: AtomicU64::new(0),
-            quiet_channel_blocks: AtomicU64::new(0),
-            total_channel_blocks: AtomicU64::new(0),
-            stop: AtomicBool::new(false),
         }
     }
 }

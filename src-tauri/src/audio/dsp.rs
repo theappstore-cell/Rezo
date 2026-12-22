@@ -405,7 +405,10 @@ pub struct DspParams {
     pub pan: f32,
     pub mode: u8,
     pub phase: bool,
-    pub silenced: bool,
+    // Fade multiplier: exactly 1 at rest, exactly 0 when muted.
+    pub fade: f32,
+    // Blocks left to reach a new volume after a scene change; 0 or 1 follows the volume at once.
+    pub glide: u32,
     pub eq6_on: bool,
     pub eq6: [f32; 6],
 }
@@ -432,7 +435,8 @@ impl Default for DspParams {
             pan: 0.0,
             mode: 0,
             phase: false,
-            silenced: false,
+            fade: 1.0,
+            glide: 0,
             eq6_on: true,
             eq6: [0.0; 6],
         }
@@ -448,6 +452,7 @@ pub struct ChannelDsp {
     cur_l: f32,
     cur_r: f32,
     gain_key: [f32; 3],
+    gain_to: f32,
     gain_lin: f32,
     pan_key: f32,
     pan_gl: f32,
@@ -465,6 +470,7 @@ impl ChannelDsp {
             cur_l: 0.0,
             cur_r: 0.0,
             gain_key: [f32::NAN; 3],
+            gain_to: 0.0,
             gain_lin: 0.0,
             pan_key: f32::NAN,
             pan_gl: 1.0,
@@ -478,6 +484,12 @@ impl ChannelDsp {
         self.tone.reset();
         self.gate.reset();
         self.comp.reset();
+    }
+
+    // The channel is silent: its next sound ramps up from zero, not from the gain it had before.
+    pub fn close(&mut self) {
+        self.cur_l = 0.0;
+        self.cur_r = 0.0;
     }
 
     pub fn process(&mut self, buf: &mut [f32], p: &DspParams) {
@@ -511,16 +523,19 @@ impl ChannelDsp {
             self.pan_gl = (p.pan.max(0.0) * std::f32::consts::FRAC_PI_2).cos();
             self.pan_gr = ((-p.pan).max(0.0) * std::f32::consts::FRAC_PI_2).cos();
         }
-        let g = if p.silenced {
-            0.0
-        } else {
-            let key = [p.gain_db, p.volume_db, p.bus_db];
-            if key != self.gain_key {
-                self.gain_key = key;
-                self.gain_lin = db_to_lin(p.gain_db) * db_to_lin(p.volume_db) * db_to_lin(p.bus_db);
+        let key = [p.gain_db, p.volume_db, p.bus_db];
+        if key != self.gain_key {
+            self.gain_to = db_to_lin(p.gain_db) * db_to_lin(p.volume_db) * db_to_lin(p.bus_db);
+            // A channel that has just started has no earlier volume to glide from.
+            if self.gain_key[0].is_nan() {
+                self.gain_lin = self.gain_to;
             }
-            self.gain_lin
-        };
+            self.gain_key = key;
+        }
+        if self.gain_lin != self.gain_to {
+            self.gain_lin = if p.glide > 1 { self.gain_lin + (self.gain_to - self.gain_lin) / p.glide as f32 } else { self.gain_to };
+        }
+        let g = self.gain_lin * p.fade;
         let sign = if p.phase { -1.0 } else { 1.0 };
         let (tl, tr) = (g * self.pan_gl * sign, g * self.pan_gr * sign);
 
@@ -580,6 +595,10 @@ impl DelayLine {
 
     pub fn max_delay_frames(&self) -> usize {
         self.cap - super::BLOCK_FRAMES - 2
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.fill(0.0);
     }
 
     pub fn bytes_for(max_delay_frames: usize) -> usize {

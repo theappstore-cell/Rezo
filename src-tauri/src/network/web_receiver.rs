@@ -103,7 +103,7 @@ async fn session(engine: Arc<Engine>, q: WsQuery, socket: WebSocket) {
         let fresh = cur.as_ref().map_or(true, |(c, _)| !Arc::ptr_eq(c, &tap));
         if fresh {
             let g = tap.gen.fetch_add(1, Ordering::AcqRel) + 1;
-            tap.drain();
+            tap.begin();
             tap.connected.store(true, Ordering::Release);
             engine.notify_changed();
             cur = Some((tap.clone(), g));
@@ -147,6 +147,7 @@ async fn session(engine: Arc<Engine>, q: WsQuery, socket: WebSocket) {
     if let Some((tap, g)) = &cur {
         if tap.gen.load(Ordering::Acquire) == *g {
             tap.connected.store(false, Ordering::Release);
+            tap.hold();
         }
     }
     engine.web_detach(&id, token);

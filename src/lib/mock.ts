@@ -33,7 +33,7 @@ let state: FullState = {
   ],
   scenes: [{ id: 'salon', name: 'Movie night' }, { id: 'soiree', name: 'Party' }, { id: 'nuit', name: 'Night mode' }],
   midiMap: [],
-  settings: { udpFrameMs: 5, bitrateKbps: 160, redundancy: true, smartOutput: true, pinEnginePeriod: false, keepUiAlive: false, httpPort: 49494, language: '', sonosLowLatency: true, checkUpdates: true },
+  settings: { udpFrameMs: 5, bitrateKbps: 160, redundancy: true, smartOutput: true, pinEnginePeriod: false, keepUiAlive: false, httpPort: 49494, language: '', sonosLowLatency: true, checkUpdates: true, fadeMs: 400, duckCalls: false, duckDb: 15 },
   httpPort: 49494,
   capture: { running: true, error: null },
   pcMuted: true,
@@ -46,6 +46,7 @@ let state: FullState = {
     { id: 'w2', kind: 'volume', layer: 'desktop', opacity: 0.6, scale: 1, locked: true, clickThrough: false, visible: true },
   ],
   hasPlanImage: false,
+  callApp: null,
 };
 let planImage: string | null = null;
 
@@ -163,7 +164,7 @@ export async function mockInvoke(cmd: string, a: Record<string, any> = {}): Prom
     case 'delete_scene': state.scenes = state.scenes.filter((s) => s.id !== a.id); return null;
     case 'rename_scene': { const s = state.scenes.find((x) => x.id === a.id); if (s) s.name = a.name; return null; }
     case 'set_midi_map': state.midiMap = a.map; return null;
-    case 'set_settings': state.settings = a.settings; return snap();
+    case 'set_settings': state.settings = a.settings; state.callApp = a.settings.duckCalls ? 'Discord' : null; return snap();
     case 'get_autostart': return false;
     case 'set_autostart': return null;
     case 'mixer_state': return mixerSnapshot();

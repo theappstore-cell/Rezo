@@ -172,6 +172,16 @@ const EN: Record<string, string> = {
   'Se lance directement dans la zone de notification.': 'Starts straight into the notification area.',
   "Coupe la sortie du PC tant qu'une enceinte réseau joue, et rétablit exactement cette sortie ensuite (même si Windows a changé de sortie entre-temps).":
     'Mutes the PC output while a network speaker plays, then restores exactly that output (even if Windows switched outputs in the meantime).',
+  Fondus: 'Fades',
+  Aucun: 'None',
+  'Le son monte et descend en douceur quand une enceinte est allumée ou éteinte, et quand une scène change les volumes. Couper le son reste rapide (0,25 s au plus).':
+    'Sound rises and falls smoothly when a speaker is switched on or off and when a scene changes the volumes. Muting stays quick (0.25 s at most).',
+  'Baisser la musique pendant un appel': 'Lower the music during a call',
+  'Baisse pendant un appel': 'Reduction during a call',
+  "Quand une application d'appel (Discord, Teams, Zoom, WhatsApp, navigateur…) utilise un micro, le son des enceintes baisse, puis remonte 3 s après la fin. Si la source est « Tout le son du PC », la voix de votre correspondant baisse aussi sur les enceintes.":
+    'When a call app (Discord, Teams, Zoom, WhatsApp, a browser…) uses a microphone, the speakers get quieter, then come back 3 s after the call ends. If the source is “All PC audio”, the other person\'s voice also gets quieter on the speakers.',
+  'Appel en cours ({app}) : musique baissée de {db} dB': 'Call in progress ({app}): music lowered by {db} dB',
+  'Appel en cours : musique baissée de {db} dB': 'Call in progress: music lowered by {db} dB',
   'Période audio basse latence': 'Low-latency audio period',
   'Pendant les envois seulement : cale le moteur audio Windows à ~3 ms au lieu de 10 ms (enceintes natives). Change la période pour toutes les applications de cette sortie ; jamais appliqué sur une sortie Bluetooth. Désactivé par défaut.':
     'While streaming only: sets the Windows audio engine to ~3 ms instead of 10 ms (native receivers). Changes the period for every app on that output; never applied to Bluetooth outputs. Off by default.',

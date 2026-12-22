@@ -1,3 +1,4 @@
+pub mod calls;
 pub mod capture;
 pub mod dsp;
 pub mod encoder;

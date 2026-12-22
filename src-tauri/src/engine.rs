@@ -11,6 +11,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+use crate::audio::calls;
 use crate::audio::capture::{self, CaptureHandle, CaptureTarget};
 use crate::audio::router::{ChannelRuntime, ChannelShared, Router};
 use crate::audio::dsp::DelayLine;
@@ -82,6 +83,8 @@ pub struct FullState {
     pub ui_zoom: f32,
     pub widgets: Vec<Widget>,
     pub has_plan_image: bool,
+    // Application in a call while the music is lowered for it; empty when its name is unknown.
+    pub call_app: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone)]
@@ -169,6 +172,12 @@ pub struct Engine {
     desc_cache: Mutex<HashMap<String, (DeviceInfo, Instant)>>,
     subs: Mutex<HashMap<String, Sub>>,
     stopping: Mutex<HashSet<String>>,
+    // Speakers fading out before their stream stops, each with the number of the switch-off it belongs to.
+    // Lock order: `leaving`, then `sinks`.
+    leaving: Mutex<HashMap<String, u64>>,
+    leave_seq: AtomicU64,
+    calls: OnceLock<calls::Watcher>,
+    call_app: Mutex<Option<&'static str>>,
     last_restart: Mutex<HashMap<String, Instant>>,
     volume_pending: Mutex<HashMap<String, u32>>,
     persist_notify: tokio::sync::Notify,
@@ -229,6 +238,7 @@ impl Engine {
         let (master, master_mute) = store.read(|c| (c.master_db, c.master_mute));
         router.shared.master_db.store(master);
         router.shared.master_mute.store(master_mute, Ordering::Relaxed);
+        router.shared.set_fade_ms(store.read(|c| c.settings.fade_ms).min(3000));
         let has_plan_image = store.dir().join(PLAN_IMAGE_FILE).exists();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(4))
@@ -264,6 +274,10 @@ impl Engine {
             desc_cache: Mutex::new(HashMap::new()),
             subs: Mutex::new(HashMap::new()),
             stopping: Mutex::new(HashSet::new()),
+            leaving: Mutex::new(HashMap::new()),
+            leave_seq: AtomicU64::new(0),
+            calls: OnceLock::new(),
+            call_app: Mutex::new(None),
             last_restart: Mutex::new(HashMap::new()),
             volume_pending: Mutex::new(HashMap::new()),
             persist_notify: tokio::sync::Notify::new(),
@@ -278,6 +292,12 @@ impl Engine {
     pub fn start(self: &Arc<Self>, app: AppHandle) {
         let _ = self.app.set(app);
         self.router.set_input(None);
+        let me = Arc::downgrade(self);
+        let _ = self.calls.set(calls::Watcher::new(move |app| {
+            if let Some(e) = me.upgrade() {
+                e.set_call(app);
+            }
+        }));
 
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -569,6 +589,7 @@ impl Engine {
                 ui_zoom: c.ui_zoom,
                 widgets: c.widgets.clone(),
                 has_plan_image: self.has_plan_image.load(Ordering::Relaxed),
+                call_app: *self.call_app.lock(),
             }
         })
     }
@@ -600,6 +621,7 @@ impl Engine {
     // No loopback stream while idle: an open stream keeps the output device (and Bluetooth links) awake.
     fn sync_capture(&self) {
         let need = self.streaming_sinks();
+        self.sync_calls(need);
         let mut cap = self.capture.lock();
         if need && cap.is_none() {
             *cap = Some(self.start_capture());
@@ -610,6 +632,30 @@ impl Engine {
                 log::info!("plus aucune enceinte active : capture arrêtée, périphérique audio libéré");
             }
         }
+    }
+
+    // Calls are looked for only while there is music to lower.
+    fn sync_calls(&self, streaming: bool) {
+        let on = streaming && self.store.read(|c| c.settings.duck_calls);
+        if let Some(w) = self.calls.get() {
+            w.enable(on);
+        }
+    }
+
+    fn set_call(&self, app: Option<&'static str>) {
+        let who = |a: &'static str| if a.is_empty() { "application inconnue" } else { a };
+        match app {
+            Some(a) => log::info!("appel en cours ({}) : musique baissée", who(a)),
+            None => log::info!("appel terminé : volume rétabli"),
+        }
+        *self.call_app.lock() = app;
+        self.apply_duck();
+        self.notify_changed();
+    }
+
+    fn apply_duck(&self) {
+        let depth = self.store.read(|c| c.settings.duck_db);
+        self.router.shared.duck_db.store(if self.call_app.lock().is_some() { -depth } else { 0.0 });
     }
 
     pub fn output_switch_engaged(&self) -> bool {
@@ -987,12 +1033,12 @@ impl Engine {
             Protocol::Sonos | Protocol::Upnp => {
                 target = Some(self.target_for(&sp)?);
                 let (prod, cons) = rtrb::RingBuffer::new(BLOCK_SAMPLES * 100);
-                self.taps.write().insert(id.to_string(), Arc::new(PcmTap::new(cons, 100)));
+                self.taps.write().insert(id.to_string(), Arc::new(PcmTap::new(cons, 100, shared.hold.clone())));
                 (SinkKind::Tap, Some(self.pump.clone()), prod)
             }
             Protocol::Web => {
                 let (prod, cons) = rtrb::RingBuffer::new(BLOCK_SAMPLES * 40);
-                self.taps.write().insert(id.to_string(), Arc::new(PcmTap::new(cons, sp.receiver_volume)));
+                self.taps.write().insert(id.to_string(), Arc::new(PcmTap::new(cons, sp.receiver_volume, shared.hold.clone())));
                 (SinkKind::Tap, Some(self.pump.clone()), prod)
             }
         };
@@ -1007,6 +1053,7 @@ impl Engine {
 
     fn teardown(&self, id: &str) {
         self.router.remove_channel(id);
+        self.leaving.lock().remove(id);
         let sink = self.sinks.lock().remove(id);
         self.taps.write().remove(id);
         self.delay_caps.lock().remove(id);
@@ -1048,6 +1095,7 @@ impl Engine {
         let mut started = vec![];
         for id in &ids {
             if self.sinks.lock().contains_key(id) {
+                self.cancel_leave(id);
                 continue;
             }
             match self.prepare(id) {
@@ -1123,6 +1171,115 @@ impl Engine {
         self.notify_changed();
     }
 
+    // Switches speakers off once their sound has faded out. The stream stops in the background; switching a speaker
+    // on again meanwhile cancels it. Speakers with nothing to fade stop at once.
+    async fn fade_off(self: &Arc<Self>, ids: Vec<String>) {
+        let fade_ms = self.store.read(|c| c.settings.fade_ms);
+        let (fading, now): (Vec<String>, Vec<String>) = {
+            let mut leaving = self.leaving.lock();
+            let sinks = self.sinks.lock();
+            let taps = self.taps.read();
+            let heard = |id: &str| match sinks.get(id).map(|s| &s.kind) {
+                Some(SinkKind::Udp(..)) => true,
+                Some(SinkKind::Tap) => taps.get(id).map_or(false, |t| t.connected.load(Ordering::Relaxed)),
+                _ => false,
+            };
+            // A grouped Sonos plays its coordinator's stream: it fades only along with it.
+            let fades = |id: &String| {
+                let source = match sinks.get(id).map(|s| &s.kind) {
+                    Some(SinkKind::Follower(c)) if ids.contains(c) => c,
+                    _ => id,
+                };
+                fade_ms > 0 && heard(source)
+            };
+            let (fading, now) = ids.iter().filter(|id| !leaving.contains_key(*id)).cloned().partition::<Vec<_>, _>(fades);
+            let seq = self.leave_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            for id in &fading {
+                leaving.insert(id.clone(), seq);
+                sinks[id].shared.leaving.store(true, Ordering::Relaxed);
+            }
+            if !fading.is_empty() {
+                self.stop_after_fade(fading.clone(), seq, fade_ms);
+            }
+            (fading, now)
+        };
+        if !fading.is_empty() {
+            self.set_active(&fading, false);
+            self.notify_changed();
+        }
+        if !now.is_empty() {
+            self.deactivate_many(now).await;
+        }
+    }
+
+    fn stop_after_fade(self: &Arc<Self>, ids: Vec<String>, seq: u64, fade_ms: u32) {
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis((fade_ms + me.time_to_ear(&ids)) as u64)).await;
+            let due: Vec<String> = {
+                let mut leaving = me.leaving.lock();
+                let due: Vec<String> = ids.into_iter().filter(|id| leaving.get(id) == Some(&seq)).collect();
+                for id in &due {
+                    leaving.remove(id);
+                }
+                due
+            };
+            if !due.is_empty() {
+                me.deactivate_many(due).await;
+            }
+        });
+    }
+
+    // How long the last sound sent takes to be heard on the slowest of these speakers: delay line, then network path.
+    fn time_to_ear(&self, ids: &[String]) -> u32 {
+        let buffers: HashMap<String, u32> = self.rt.lock().iter().map(|(id, r)| (id.clone(), r.client_buf_ms)).collect();
+        self.store.read(|c| {
+            let base = c.speakers.iter().map(|s| s.params.delay_ms).fold(0.0f32, f32::min);
+            c.speakers
+                .iter()
+                .filter(|s| ids.contains(&s.id))
+                .map(|s| {
+                    let path = Self::latency_estimate(s, true, &c.settings, buffers.get(&s.id).copied().unwrap_or(0)).unwrap_or(500);
+                    path + (s.params.delay_ms - base).max(0.0) as u32
+                })
+                .max()
+                .unwrap_or(0)
+                .min(1500)
+                + 50
+        })
+    }
+
+    fn cancel_leave(&self, id: &str) {
+        {
+            let mut leaving = self.leaving.lock();
+            if leaving.remove(id).is_none() {
+                return;
+            }
+            if let Some(s) = self.sinks.lock().get(id) {
+                s.shared.leaving.store(false, Ordering::Relaxed);
+            }
+        }
+        self.set_active(&[id.to_string()], true);
+    }
+
+    fn set_active(&self, ids: &[String], on: bool) {
+        self.store.write(|c| {
+            for id in ids {
+                if let Some(s) = c.speaker_mut(id) {
+                    s.active = on;
+                }
+            }
+        });
+    }
+
+    // A speaker whose stream is being closed can only be started again once that is done.
+    async fn wait_stopped(&self, ids: &[String]) {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) && ids.iter().any(|id| self.stopping.lock().contains(id)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub async fn deactivate_many(self: &Arc<Self>, ids: Vec<String>) {
         let running = self.running_ids();
         if self.pc_muted.load(Ordering::Relaxed) && running.iter().all(|id| ids.contains(id)) {
@@ -1132,12 +1289,14 @@ impl Engine {
         // Grouped members leave their group instead of stopping it; members of a stopped coordinator that are
         // still wanted get a stream of their own back.
         let (leaving, orphans): (Vec<String>, Vec<String>) = {
+            let mut fading = self.leaving.lock();
+            fading.retain(|id, _| !ids.contains(id));
             let sinks = self.sinks.lock();
             let leaving = ids.iter().filter(|id| matches!(sinks.get(*id).map(|s| &s.kind), Some(SinkKind::Follower(_)))).cloned().collect();
             let orphans = sinks
                 .iter()
                 .filter_map(|(fid, s)| match &s.kind {
-                    SinkKind::Follower(c) if ids.contains(c) && !ids.contains(fid) => Some(fid.clone()),
+                    SinkKind::Follower(c) if ids.contains(c) && !ids.contains(fid) && !fading.contains_key(fid) => Some(fid.clone()),
                     _ => None,
                 })
                 .collect();
@@ -1198,11 +1357,7 @@ impl Engine {
     pub async fn set_send(self: &Arc<Self>, id: &str, on: bool) {
         // The user's choice wins over a pending "Identify" switch-off.
         self.identifying.lock().remove(id);
-        if on {
-            self.activate_many(vec![id.to_string()]).await;
-        } else {
-            self.deactivate_many(vec![id.to_string()]).await;
-        }
+        self.switch(vec![id.to_string()], on).await;
     }
 
     pub async fn set_room_send(self: &Arc<Self>, room_id: &str, on: bool) {
@@ -1215,10 +1370,15 @@ impl Engine {
                 .map(|s| s.id.clone())
                 .collect()
         });
+        self.switch(ids, on).await;
+    }
+
+    async fn switch(self: &Arc<Self>, ids: Vec<String>, on: bool) {
         if on {
+            self.wait_stopped(&ids).await;
             self.activate_many(ids).await;
         } else {
-            self.deactivate_many(ids).await;
+            self.fade_off(ids).await;
         }
     }
 
@@ -1843,7 +2003,9 @@ impl Engine {
             sp.use_line_in = on;
             Ok(())
         })?;
-        if self.sinks.lock().contains_key(id) {
+        // A speaker that is fading out just stops: it will use the new input next time.
+        let restart = !self.leaving.lock().contains_key(id) && self.sinks.lock().contains_key(id);
+        if restart {
             self.deactivate_many(vec![id.to_string()]).await;
             self.activate_many(vec![id.to_string()]).await;
         }
@@ -2035,6 +2197,8 @@ impl Engine {
 
     pub async fn apply_scene(self: &Arc<Self>, id: &str) -> Result<()> {
         let scene = self.store.read(|c| c.scenes.iter().find(|s| s.id == id).cloned()).ok_or_else(|| anyhow!("scène inconnue"))?;
+        // Volumes glide to their new values, speakers fade in and out.
+        self.router.shared.glide.fetch_add(1, Ordering::Release);
         self.set_master(scene.master_db);
         self.store.write(|c| {
             for (rid, sr) in &scene.rooms {
@@ -2065,6 +2229,9 @@ impl Engine {
                 }
             });
         }
+        let wanted: Vec<String> = scene.speakers.iter().filter(|(_, s)| s.active).map(|(id, _)| id.clone()).collect();
+        wanted.iter().for_each(|id| self.cancel_leave(id));
+        self.wait_stopped(&wanted).await;
         let running = self.running_ids();
         let known: HashSet<String> = self.store.read(|c| c.speakers.iter().map(|s| s.id.clone()).collect());
         let to_on: Vec<String> = scene.speakers.iter().filter(|(id, s)| s.active && known.contains(*id) && !running.contains(*id)).map(|(id, _)| id.clone()).collect();
@@ -2081,7 +2248,7 @@ impl Engine {
             }
         });
         let online_on: Vec<String> = to_on.into_iter().filter(|id| !offline_on.contains(id)).collect();
-        self.deactivate_many(to_off).await;
+        self.fade_off(to_off).await;
         self.activate_many(online_on).await;
         self.notify_changed();
         Ok(())
@@ -2091,17 +2258,22 @@ impl Engine {
         self.store.write(|c| c.midi_map = map);
     }
 
-    pub async fn set_settings(self: &Arc<Self>, new: Settings) {
+    pub async fn set_settings(self: &Arc<Self>, mut new: Settings) {
+        new.sanitize();
         let old = self.store.write(|c| {
             let mut new = new.clone();
             new.language = c.settings.language.clone();
             std::mem::replace(&mut c.settings, new)
         });
+        self.router.shared.set_fade_ms(new.fade_ms);
+        self.apply_duck();
+        self.sync_calls(self.streaming_sinks());
         if old.pin_engine_period != new.pin_engine_period {
             self.restart_capture();
         }
         if old.udp_frame_ms != new.udp_frame_ms || old.bitrate_kbps != new.bitrate_kbps || old.redundancy != new.redundancy {
-            let running = self.running_ids();
+            let mut running = self.running_ids();
+            running.retain(|id| !self.leaving.lock().contains_key(id));
             let ids: Vec<String> = self.store.read(|c| {
                 c.speakers.iter().filter(|s| s.protocol == Protocol::Native && running.contains(&s.id)).map(|s| s.id.clone()).collect()
             });

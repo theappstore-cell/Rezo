@@ -495,6 +495,11 @@ struct WavStream {
 }
 
 impl WavStream {
+    // False once the speaker has opened a newer connection.
+    fn is_current(&self) -> bool {
+        self.tap.gen.load(Ordering::Acquire) == self.my_gen
+    }
+
     fn add_sent(&mut self, n: u64) {
         self.sent += n;
         self.tap.position.fetch_max(self.base + self.sent, Ordering::Relaxed);
@@ -503,8 +508,9 @@ impl WavStream {
 
 impl Drop for WavStream {
     fn drop(&mut self) {
-        if self.tap.gen.load(Ordering::Acquire) == self.my_gen {
+        if self.is_current() {
             self.tap.connected.store(false, Ordering::Release);
+            self.tap.hold();
         }
         log::info!(
             "flux {} : fin après {:.1} s ({} Ko) — {}",
@@ -616,7 +622,7 @@ pub async fn wav_handler(
 
     let my_gen = tap.gen.fetch_add(1, Ordering::AcqRel) + 1;
     if stage == 2 {
-        tap.drain();
+        tap.begin();
         tap.connected.store(true, Ordering::Release);
         engine.notify_changed();
     }
@@ -642,6 +648,9 @@ pub async fn wav_handler(
             match st.stage {
                 0 => {
                     st.stage = 1;
+                    if st.is_current() {
+                        st.tap.hold();
+                    }
                     st.tap.connected.store(true, Ordering::Release);
                     st.engine.notify_changed();
                     let h = wav_streaming_header(48_000, 2);
@@ -654,7 +663,9 @@ pub async fn wav_handler(
                         st.add_sent(240 * 4);
                         return Some((Ok(preroll_chunk()), st));
                     }
-                    st.tap.drain();
+                    if st.is_current() {
+                        st.tap.begin();
+                    }
                     st.stage = 2;
                 }
                 _ => {
@@ -668,7 +679,7 @@ pub async fn wav_handler(
                         drop(st);
                         return None;
                     }
-                    if st.tap.gen.load(Ordering::Acquire) != st.my_gen {
+                    if !st.is_current() {
                         st.ended = Some("remplacé par une connexion plus récente de l'enceinte");
                         drop(st);
                         return None;

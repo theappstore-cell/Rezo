@@ -109,6 +109,9 @@ export interface Settings {
   language: string;
   sonosLowLatency: boolean;
   checkUpdates: boolean;
+  fadeMs: number;
+  duckCalls: boolean;
+  duckDb: number;
 }
 
 export interface MediaState {
@@ -165,6 +168,8 @@ export interface FullState {
   uiZoom: number;
   widgets: Widget[];
   hasPlanImage: boolean;
+  /** Application in a call while the music is lowered for it ('' when its name is unknown). */
+  callApp: string | null;
 }
 
 export interface AudioApp {

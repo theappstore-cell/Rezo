@@ -7,9 +7,12 @@ pub mod web_receiver;
 pub mod xml;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rtrb::Consumer;
+
+use crate::audio::router::Hold;
 
 pub struct PcmTap {
     pub cons: Mutex<Consumer<f32>>,
@@ -20,10 +23,13 @@ pub struct PcmTap {
     pub volume: AtomicU32,
     // Highest byte offset of the HTTP stream served so far: a Range request beyond it is a probe, not a resume.
     pub position: AtomicU64,
+    // Keeps the speaker's channel silent until someone listens, so that its fade-in is heard from the start.
+    hold: Arc<Hold>,
 }
 
 impl PcmTap {
-    pub fn new(cons: Consumer<f32>, volume: u32) -> Self {
+    pub fn new(cons: Consumer<f32>, volume: u32, hold: Arc<Hold>) -> Self {
+        hold.hold();
         Self {
             cons: Mutex::new(cons),
             connected: AtomicBool::new(false),
@@ -31,10 +37,21 @@ impl PcmTap {
             gen: AtomicU64::new(0),
             volume: AtomicU32::new(volume.min(100)),
             position: AtomicU64::new(0),
+            hold,
         }
     }
 
-    pub fn drain(&self) {
+    // The listener is ready for the live sound: drop what has piled up, then let the channel fade in.
+    pub fn begin(&self) {
+        self.drain();
+        self.hold.release();
+    }
+
+    pub fn hold(&self) {
+        self.hold.hold();
+    }
+
+    fn drain(&self) {
         let mut c = self.cons.lock();
         let n = c.slots();
         if n > 0 {

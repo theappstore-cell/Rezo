@@ -434,6 +434,19 @@ export function SettingsModal() {
         {isWindows && <Row title="Smart Output" hint={t("Coupe la sortie du PC tant qu'une enceinte réseau joue, et rétablit exactement cette sortie ensuite (même si Windows a changé de sortie entre-temps).")}>
           <Toggle on={set.smartOutput} label="Smart Output" onChange={(v) => void update({ smartOutput: v })} />
         </Row>}
+        <Row title={t('Fondus')} hint={t("Le son monte et descend en douceur quand une enceinte est allumée ou éteinte, et quand une scène change les volumes. Couper le son reste rapide (0,25 s au plus).")}>
+          <select className="rounded-[2px] border border-line bg-inset px-2 py-1.5 text-[12px]" aria-label={t('Fondus')} value={set.fadeMs} onChange={(e) => void update({ fadeMs: Number(e.target.value) })}>
+            {[...new Set([0, 200, 400, 1000, 2000, set.fadeMs])].sort((a, b) => a - b).map((ms) => <option key={ms} value={ms}>{ms ? `${(ms / 1000).toLocaleString(lang)} s` : t('Aucun')}</option>)}
+          </select>
+        </Row>
+        {isWindows && <Row title={t('Baisser la musique pendant un appel')} hint={t("Quand une application d'appel (Discord, Teams, Zoom, WhatsApp, navigateur…) utilise un micro, le son des enceintes baisse, puis remonte 3 s après la fin. Si la source est « Tout le son du PC », la voix de votre correspondant baisse aussi sur les enceintes.")}>
+          <div className="flex shrink-0 items-center gap-2">
+            {set.duckCalls && <select className="rounded-[2px] border border-line bg-inset px-2 py-1.5 text-[12px]" aria-label={t('Baisse pendant un appel')} value={set.duckDb} onChange={(e) => void update({ duckDb: Number(e.target.value) })}>
+              {[...new Set([10, 15, 20, 30, set.duckDb])].sort((a, b) => a - b).map((db) => <option key={db} value={db}>−{db} dB</option>)}
+            </select>}
+            <Toggle on={set.duckCalls} label={t('Baisser la musique pendant un appel')} onChange={(v) => void update({ duckCalls: v })} />
+          </div>
+        </Row>}
         {isWindows && <Row title={t('Période audio basse latence')} hint={t('Pendant les envois seulement : cale le moteur audio Windows à ~3 ms au lieu de 10 ms (enceintes natives). Change la période pour toutes les applications de cette sortie ; jamais appliqué sur une sortie Bluetooth. Désactivé par défaut.')}>
           <Toggle on={set.pinEnginePeriod} label={t('Période audio basse latence')} onChange={(v) => void update({ pinEnginePeriod: v })} />
         </Row>}

@@ -336,6 +336,18 @@ pub struct Settings {
     pub language: String,
     pub sonos_low_latency: bool,
     pub check_updates: bool,
+    // Fade when a speaker is switched on or off and when a scene changes the volumes (0: none).
+    pub fade_ms: u32,
+    // Lower the music by `duck_db` while a call is in progress on this PC.
+    pub duck_calls: bool,
+    pub duck_db: f32,
+}
+
+impl Settings {
+    pub fn sanitize(&mut self) {
+        self.fade_ms = self.fade_ms.min(3000);
+        self.duck_db = if self.duck_db.is_finite() { self.duck_db.clamp(3.0, 40.0) } else { 15.0 };
+    }
 }
 
 impl Default for Settings {
@@ -351,6 +363,9 @@ impl Default for Settings {
             language: String::new(),
             sonos_low_latency: true,
             check_updates: true,
+            fade_ms: 400,
+            duck_calls: false,
+            duck_db: 15.0,
         }
     }
 }
